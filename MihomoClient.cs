@@ -2,21 +2,23 @@ using System.IO.Pipes;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Principal;
 using System.Text.Json;
 
 namespace ClashSpeedTest;
 
 /// <summary>
 /// Clash / Mihomo 控制接口客户端。
-/// 优先通过命名管道(pipe://verge-mihomo)连接 Clash Verge Rev 内核，
-/// 失败时回退到 TCP(http://127.0.0.1:9097 / 9090)。
+/// 连接方式和凭据由 MihomoConnection 按控制接口分别提供。
 /// </summary>
 public sealed class MihomoClient : IDisposable
 {
     private readonly HttpClient _http;
     public string Endpoint { get; }
 
-    public MihomoClient(string endpoint = "")
+    public MihomoClient(string endpoint = "") : this(endpoint, null) { }
+
+    internal MihomoClient(string endpoint, string? secret)
     {
         Endpoint = NormalizeEndpoint(endpoint);
         HttpMessageHandler handler;
@@ -28,11 +30,12 @@ public sealed class MihomoClient : IDisposable
             handler = new SocketsHttpHandler
             {
                 UseProxy = false,
+                AllowAutoRedirect = false,
                 ConnectTimeout = TimeSpan.FromSeconds(5),
                 ConnectCallback = async (_, ct) =>
                 {
                     var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
-                        PipeOptions.Asynchronous);
+                        PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous);
                     try
                     {
                         await pipe.ConnectAsync(ct);
@@ -49,11 +52,13 @@ public sealed class MihomoClient : IDisposable
         }
         else
         {
-            handler = new HttpClientHandler { UseProxy = false };
+            handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false };
             baseAddress = new Uri(Endpoint);
         }
 
         _http = new HttpClient(handler) { BaseAddress = baseAddress, Timeout = TimeSpan.FromSeconds(8) };
+        if (!string.IsNullOrEmpty(secret) && baseAddress.IsLoopback && handler is HttpClientHandler)
+            _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
     }
 
     /// <summary>拉取节点列表 + 配置(mixed-port)，并挑出主选择组。</summary>
@@ -63,28 +68,29 @@ public sealed class MihomoClient : IDisposable
         using var configDoc = await GetJsonAsync("configs", ct);
 
         var proxies = new Dictionary<string, ProxyInfo>(StringComparer.Ordinal);
-        if (proxiesDoc.RootElement.TryGetProperty("proxies", out var pe))
+        if (!proxiesDoc.RootElement.TryGetProperty("proxies", out var pe) ||
+            pe.ValueKind != JsonValueKind.Object)
+            throw new JsonException("缺少 proxies 字段");
+
+        foreach (var p in pe.EnumerateObject())
         {
-            foreach (var p in pe.EnumerateObject())
+            var all = new List<string>();
+            if (p.Value.TryGetProperty("all", out var allEl) &&
+                allEl.ValueKind == JsonValueKind.Array)
             {
-                var all = new List<string>();
-                if (p.Value.TryGetProperty("all", out var allEl) &&
-                    allEl.ValueKind == JsonValueKind.Array)
+                foreach (var item in allEl.EnumerateArray())
                 {
-                    foreach (var item in allEl.EnumerateArray())
-                    {
-                        if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s)
-                            all.Add(s);
-                    }
+                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s)
+                        all.Add(s);
                 }
-                proxies[p.Name] = new ProxyInfo
-                {
-                    Name = p.Name,
-                    Type = ReadString(p.Value, "type"),
-                    Now = ReadString(p.Value, "now"),
-                    All = all
-                };
             }
+            proxies[p.Name] = new ProxyInfo
+            {
+                Name = p.Name,
+                Type = ReadString(p.Value, "type"),
+                Now = ReadString(p.Value, "now"),
+                All = all
+            };
         }
 
         var cfg = configDoc.RootElement;

@@ -7,7 +7,7 @@ namespace ClashSpeedTest;
 /// 节点测速核心：切换节点 → 测延迟 → 通过本地代理真实下载测速。
 /// 下载前先"热身"1MB（Hysteria2/QUIC 连接提速），再正式计时。
 /// </summary>
-public sealed class NodeSpeedTestService
+public sealed class NodeSpeedTestService : IDisposable
 {
     private const string ChromeUa =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -16,6 +16,8 @@ public sealed class NodeSpeedTestService
     private readonly MihomoClient _mihomo;
     private readonly string _group;
     private readonly HttpClient _downloader;
+
+    public void Dispose() => _downloader.Dispose();
 
     public NodeSpeedTestService(MihomoClient mihomo, string group, string proxyUrl)
     {

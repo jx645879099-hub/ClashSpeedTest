@@ -18,7 +18,6 @@ public partial class MainWindow : Window
     private MihomoClient? _mihomo;
     private NodeSpeedTestService? _service;
     private string _group = "";
-    private string _proxyUrl = "";
     private string _originalNode = "";
     private CancellationTokenSource? _cts;
     private readonly ObservableCollection<NodeResult> _results = new();
@@ -27,39 +26,69 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         LstNodes.ItemsSource = _results;
-        Loaded += OnLoaded;
+        Loaded += OnRescan;
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs e)
+    // 启动和重新检测都重新发现控制接口，避免沿用已经失效的连接。
+    private async void OnRescan(object sender, RoutedEventArgs e)
     {
+        if (!BtnRescan.IsEnabled) return;
+        SetBusy(true);
+        BtnExport.IsEnabled = false;
+        TxtMeta.Text = TxtFooter.Text = "正在连接 Clash 内核…";
+        TxtFooter.ToolTip = null;
+        SetBadge("连接中", "#656D76");
+        TxtProgress.Text = "正在检测…";
+        Progress.Value = 0;
+        TxtDone.Text = "0 / 0";
+        TxtOkRate.Text = "—";
+        RecoBox.Visibility = Visibility.Collapsed;
+        TxtBestName.Text = TxtBestMeta.Text = "";
+
+        ResetConnection();
         try
         {
-            TxtMeta.Text = "正在连接 Clash 内核…";
-            _mihomo = await ConnectMihomoAsync();
-            var state = await _mihomo.GetStateAsync();
-            _proxyUrl = state.ProxyUrl;
+            var (client, state) = await MihomoConnection.ConnectAsync();
+            _mihomo = client;
+            ApplyState(client, state);
+            TxtProgress.Text = "就绪 · 等待开始";
             SetBadge("就绪", "#656D76");
-            await RefreshAllAsync(state);
         }
         catch (Exception ex)
         {
-            TxtMeta.Text = "无法连接 Clash：请确认已启动并载入订阅";
-            TxtFooter.Text = "连接失败：" + ex.Message;
+            ResetConnection();
+            _results.Clear();
+            RebindGrid();
+            TxtAirline.Text = TxtGroup.Text = TxtPort.Text = "—";
+            TxtAirline.ToolTip = TxtGroup.ToolTip = null;
+            TxtMeta.Text = "无法连接 Clash 内核";
+            TxtProgress.Text = "未连接";
+            TxtFooter.Text = "请检查 Clash 控制接口后点击“重新检测”";
+            TxtFooter.ToolTip = ex.Message;
             SetBadge("连接失败", "#CF222E");
-            MessageBox.Show("无法连接 Clash 内核。\n\n" + ex.Message +
-                "\n\n请确认：1) Clash Verge Rev 正在运行 2) 已载入订阅 3) 系统代理或 TUN 已开启。",
+            MessageBox.Show(this, ex.Message + "\n\n" + TxtFooter.Text,
                 "连接失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            BtnExport.IsEnabled = _results.Count > 0;
+            SetBusy(false);
         }
     }
 
-    /// <summary>重新检测：读 Verge 订阅(机场) + 拉取当前配置的节点列表。</summary>
-    private async Task RefreshAllAsync(ClashState? state = null)
+    private void ResetConnection()
     {
-        if (_mihomo == null) return;
-        state ??= await _mihomo.GetStateAsync();
+        _service?.Dispose();
+        _service = null;
+        _mihomo?.Dispose();
+        _mihomo = null;
+        _group = "";
+    }
+
+    private void ApplyState(MihomoClient client, ClashState state)
+    {
         _group = state.Group;
-        _proxyUrl = state.ProxyUrl;
-        _service = new NodeSpeedTestService(_mihomo, _group, _proxyUrl);
+        _service = new NodeSpeedTestService(client, _group, state.ProxyUrl);
 
         // 机场 = Verge profiles.yaml 里的 remote 订阅
         var profiles = VergeProfiles.Load();
@@ -97,23 +126,11 @@ public partial class MainWindow : Window
             : "未检测到节点，请检查 Clash 订阅";
     }
 
-    private async void OnRescan(object sender, RoutedEventArgs e)
+    private void SetBusy(bool busy)
     {
-        try
-        {
-            BtnRescan.IsEnabled = false;
-            TxtFooter.Text = "正在重新检测…";
-            await RefreshAllAsync();
-            TxtFooter.Text = "重新检测完成";
-        }
-        catch (Exception ex)
-        {
-            TxtFooter.Text = "重新检测失败：" + ex.Message;
-        }
-        finally
-        {
-            BtnRescan.IsEnabled = true;
-        }
+        BtnRescan.IsEnabled = !busy;
+        BtnStart.IsEnabled = !busy && _service != null;
+        BtnUseBest.IsEnabled = !busy;
     }
 
     private static NodeResult MakeNode(string name, string type, int rank, bool isCurrent)
@@ -140,27 +157,6 @@ public partial class MainWindow : Window
         r.NotifyAll();
     }
 
-    private static async Task<MihomoClient> ConnectMihomoAsync()
-    {
-        string[] endpoints = { "", "http://127.0.0.1:9097", "http://127.0.0.1:9090" };
-        Exception? last = null;
-        foreach (var ep in endpoints)
-        {
-            var client = new MihomoClient(ep);
-            try
-            {
-                await client.GetStateAsync();
-                return client;
-            }
-            catch (Exception ex)
-            {
-                last = ex;
-                client.Dispose();
-            }
-        }
-        throw new InvalidOperationException("所有连接方式均失败：" + last?.Message);
-    }
-
     private TestOptions CurrentOptions()
     {
         return new TestOptions
@@ -175,7 +171,7 @@ public partial class MainWindow : Window
 
     private async void OnStart(object sender, RoutedEventArgs e)
     {
-        if (_mihomo == null || _service == null) return;
+        if (!BtnStart.IsEnabled || _mihomo == null || _service == null) return;
         if (string.IsNullOrEmpty(_group))
         {
             MessageBox.Show("未检测到机场/选择组，请先点重新检测按钮。", "提示",
@@ -208,7 +204,7 @@ public partial class MainWindow : Window
 
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
-        BtnStart.IsEnabled = false;
+        SetBusy(true);
         BtnStop.IsEnabled = true;
         SetBadge("测速中…", "#0969DA");
 
@@ -356,7 +352,7 @@ public partial class MainWindow : Window
                     await _mihomo.SelectProxyAsync(_group, _originalNode);
             }
             catch { restored = false; }
-            BtnStart.IsEnabled = true;
+            SetBusy(false);
             BtnStop.IsEnabled = false;
             Dispatcher.Invoke(() =>
             {
@@ -375,7 +371,7 @@ public partial class MainWindow : Window
         if (sender is not Button btn || btn.Tag is not string name) return;
         if (!BtnStart.IsEnabled)
         {
-            TxtFooter.Text = "测速进行中，请先停止再重测。";
+            TxtFooter.Text = "请等待当前操作完成后再重测。";
             return;
         }
         if (string.IsNullOrEmpty(_group)) return;
@@ -384,9 +380,7 @@ public partial class MainWindow : Window
         if (row == null) return;
 
         var opts = CurrentOptions();
-        _service = new NodeSpeedTestService(_mihomo, _group, _proxyUrl);
-        BtnStart.IsEnabled = false;
-        BtnRescan.IsEnabled = false;
+        SetBusy(true);
         row.RetestVisibility = Visibility.Collapsed;
         SetState(row, "测速中", "#DDEBF6", "#0969DA", "#0969DA");
         TxtFooter.Text = $"正在重测：{name}";
@@ -431,8 +425,7 @@ public partial class MainWindow : Window
                 try { await _mihomo.SelectProxyAsync(_group, nodeBeforeRetest); }
                 catch { TxtFooter.Text += " · 恢复原节点失败"; }
             }
-            BtnStart.IsEnabled = true;
-            BtnRescan.IsEnabled = true;
+            SetBusy(false);
         }
     }
 
@@ -487,12 +480,12 @@ public partial class MainWindow : Window
         if (_mihomo == null || string.IsNullOrEmpty(_group)) return;
         if (!BtnStart.IsEnabled)
         {
-            TxtFooter.Text = "测速进行中，完成或停止后才能切换节点。";
+            TxtFooter.Text = "请等待当前操作完成后再切换节点。";
             return;
         }
 
         SetUseButtonsEnabled(false);
-        BtnUseBest.IsEnabled = false;
+        SetBusy(true);
         TxtFooter.Text = $"正在切换到：{name}…";
         try
         {
@@ -521,7 +514,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            BtnUseBest.IsEnabled = true;
+            SetBusy(false);
         }
     }
 

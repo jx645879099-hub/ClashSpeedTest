@@ -24,7 +24,7 @@ Clash 自带的"延迟测试"只能看 ping，测不出节点能不能下载。�
 
 1. 从 [Releases](https://github.com/jx645879099-hub/ClashSpeedTest/releases/latest) 下载 ZIP 完整包（已含 .NET 运行时，任何 Win10/11 双击即用）
 2. 解压，双击 `ClashSpeedTest.exe`
-3. 保持 Clash Verge Rev 正常运行（自动通过命名管道对接，无需配置）
+3. 启动 Clash Verge Rev 并载入订阅。如果测速工具已打开，点击【重新检测】即可重新连接
 4. 点击【开始测速】即可
 
 > 当前版本以 **Clash Verge Rev（Windows）** 为基准对接（自动识别 mixed-port 和订阅）。
@@ -35,6 +35,7 @@ Clash 自带的"延迟测试"只能看 ping，测不出节点能不能下载。�
 
 ```powershell
 dotnet build .\ClashSpeedTest.csproj -c Release
+dotnet test .\tests\ClashSpeedTest.Tests.csproj -c Release
 dotnet publish .\ClashSpeedTest.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o dist
 ```
 
@@ -42,7 +43,8 @@ dotnet publish .\ClashSpeedTest.csproj -c Release -r win-x64 --self-contained tr
 
 ## 技术要点
 
-- 通过 **Windows 命名管道** `\\.\pipe\verge-mihomo` 对接 Clash Verge Rev 内核（失败回退 TCP 9097/9090），零配置
+- 优先查找运行中的 **Windows 命名管道**，兼容 `verge-mihomo` 和带动态后缀的服务、sidecar 管道。
+- 管道不可用时，从 Clash Verge Rev 的 `clash-verge.yaml`（文件不存在时使用 `config.yaml`）读取本机控制地址和密钥。密钥仅用于该回环地址，其他备用端口 9097、9090 不携带密钥。连接失败时可查看各次尝试的原因。
 - 批量延迟接口 `GET /group/{组}/delay`（内核并发测），失败回退并发单节点测
 - 下载测速前先"热身"1MB（Hysteria2/QUIC 连接提速），再正式计时
 - 测速文件用 Cloudflare 官方 50MB（可在界面自定义测速源 URL）

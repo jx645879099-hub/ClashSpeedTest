@@ -14,4 +14,9 @@
     <DebugType>embedded</DebugType>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Compile Remove="tests\**\*.cs" />
+    <InternalsVisibleTo Include="ClashSpeedTest.Tests" />
+  </ItemGroup>
+
 </Project>

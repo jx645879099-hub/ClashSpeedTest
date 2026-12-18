@@ -9,6 +9,10 @@ namespace ClashSpeedTest;
 /// </summary>
 public sealed class VergeProfiles
 {
+    internal static string ConfigDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "io.github.clash-verge-rev.clash-verge-rev");
+
     public List<string> Airlines { get; } = new();
     public string CurrentName { get; private set; } = "";
     public string? FilePath { get; }
@@ -18,9 +22,7 @@ public sealed class VergeProfiles
     /// <summary>自动定位并解析 profiles.yaml；失败时返回一个空对象（不抛异常）。</summary>
     public static VergeProfiles Load()
     {
-        var apd = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        var path = Path.Combine(apd,
-            "io.github.clash-verge-rev.clash-verge-rev", "profiles.yaml");
+        var path = Path.Combine(ConfigDirectory, "profiles.yaml");
         var result = new VergeProfiles(File.Exists(path) ? path : null);
         if (result.FilePath == null) return result;
         try
