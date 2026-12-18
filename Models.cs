@@ -32,6 +32,7 @@ public sealed class NodeResult : System.ComponentModel.INotifyPropertyChanged
     public Brush StatusFg { get; set; } = Brush("#656D76");
     public Brush LeftBar { get; set; } = Brush("#D0D7DE");
     public bool Ok { get; set; }
+    public bool UsedFallback { get; set; }
     public double Mbs { get; set; }
     public int DelayMs { get; set; }
     /// <summary>延迟 error（连不上），跳过下载，显示"重测"按钮。</summary>
@@ -57,10 +58,13 @@ public sealed class NodeResult : System.ComponentModel.INotifyPropertyChanged
 
 public sealed class TestOptions
 {
+    public const string DefaultUrl = "https://speed.cloudflare.com/__down?bytes=52428800";
+    public const string CacheFlyUrl = "https://cachefly.cachefly.net/100mb.test";
     public int Seconds { get; set; } = 10;
     public double MaxMb { get; set; } = 30;
     public string Filter { get; set; } = "";
-    public string Url { get; set; } = "https://speed.cloudflare.com/__down?bytes=52428800";
+    public string Url { get; set; } = DefaultUrl;
+    public bool AllowFallback { get; set; } = true;
     public bool DelayOnly { get; set; }
     public string DelayUrl { get; set; } = "http://www.gstatic.com/generate_204";
 }

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 
@@ -5,7 +7,7 @@ namespace ClashSpeedTest;
 
 /// <summary>
 /// 节点测速核心：切换节点 → 测延迟 → 通过本地代理真实下载测速。
-/// 下载前先"热身"1MB（Hysteria2/QUIC 连接提速），再正式计时。
+/// 每个节点使用新的代理隧道，预热流量也计入下载上限。
 /// </summary>
 public sealed class NodeSpeedTestService : IDisposable
 {
@@ -28,10 +30,13 @@ public sealed class NodeSpeedTestService : IDisposable
             Proxy = new WebProxy(proxyUrl),
             UseProxy = true,
             ConnectTimeout = TimeSpan.FromSeconds(10),
+            // 选择组变更不会迁移已经建立的 HTTPS 隧道。
+            PooledConnectionLifetime = TimeSpan.Zero,
+            MaxResponseDrainSize = 0,
         };
         _downloader = new HttpClient(handler)
         {
-            Timeout = Timeout.InfiniteTimeSpan,   // 超时由循环控制
+            Timeout = Timeout.InfiniteTimeSpan,   // 分别限制响应头和正文的等待时间
         };
         _downloader.DefaultRequestHeaders.UserAgent.ParseAdd(ChromeUa);
     }
@@ -63,7 +68,7 @@ public sealed class NodeSpeedTestService : IDisposable
         }
         catch (OperationCanceledException)
         {
-            r.StatusText = "已停止";
+            r.StatusText = ct.IsCancellationRequested ? "已停止" : "操作超时";
         }
         catch (Exception ex)
         {
@@ -88,7 +93,7 @@ public sealed class NodeSpeedTestService : IDisposable
         }
         catch (OperationCanceledException)
         {
-            r.StatusText = "已停止";
+            r.StatusText = ct.IsCancellationRequested ? "已停止" : "操作超时";
         }
         catch (Exception ex)
         {
@@ -98,68 +103,100 @@ public sealed class NodeSpeedTestService : IDisposable
         return r;
     }
 
+    private const string BackupUrl = "https://proof.ovh.net/files/100Mb.dat";
+    private const int MinSample = 64 * 1024;
+
     private async Task RunDownloadPhaseAsync(NodeResult r, TestOptions opts, CancellationToken ct)
     {
-        var (mbs, mbps, err) = await DownloadSpeedAsync(opts.Url, opts.Seconds,
-            (long)(opts.MaxMb * 1024 * 1024), ct);
-        r.Mbs = mbs;
-        if (mbs > 0)
+        var budget = (long)(opts.MaxMb * 1024 * 1024);
+        var (speed, bytes, error) = await DownloadSpeedAsync(opts.Url, opts.Seconds, budget, ct);
+        if (speed == 0 && opts.AllowFallback && budget - bytes >= MinSample &&
+            opts.Url is TestOptions.DefaultUrl or TestOptions.CacheFlyUrl)
         {
-            r.Ok = true;
-            r.SpeedText = $"{mbs:F2} MB/s  ({mbps:F0} Mbps)";
-            r.StatusText = "完成";
+            ct.ThrowIfCancellationRequested();
+            r.UsedFallback = true;
+            var retry = await DownloadSpeedAsync(BackupUrl, opts.Seconds, budget - bytes, ct);
+            speed = retry.Speed;
+            if (speed == 0) error = $"{error}，OVH 备用源{retry.Error}";
         }
-        else
-        {
-            r.Ok = false;
-            r.SpeedText = "-";
-            r.StatusText = $"失败 {err}";
-        }
-        r.ErrorOnly = false;
-        r.RetestVisibility = System.Windows.Visibility.Collapsed;
+
+        r.Mbs = speed;
+        r.Ok = speed > 0;
+        r.SpeedText = r.Ok ? $"{speed:F2} MB/s  ({speed * 8:F0} Mbps)" : "-";
+        r.StatusText = r.Ok ? (r.UsedFallback ? "完成 · 备用源" : "完成") : $"失败 {error}";
+        r.ErrorOnly = !r.Ok;
+        r.RetestVisibility = r.Ok ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
     }
 
-    private async Task<(double mbs, double mbps, string err)> DownloadSpeedAsync(
+    private async Task<(double Speed, long Bytes, string Error)> DownloadSpeedAsync(
         string url, int maxSeconds, long maxBytes, CancellationToken ct)
     {
+        long total = 0;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
+            deadline.CancelAfter(TimeSpan.FromSeconds(12));
             using var resp = await _downloader.GetAsync(url,
-                HttpCompletionOption.ResponseHeadersRead, ct);
-            resp.EnsureSuccessStatusCode();
-            await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-            var buf = new byte[256 * 1024];
+                HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            if (!resp.IsSuccessStatusCode)
+                return (0, 0, $"HTTP {(int)resp.StatusCode}");
 
-            // 热身：读到 1MB 或 15 秒，不计速
-            long warm = 0;
-            var t0 = DateTime.UtcNow;
-            while (warm < 1024 * 1024 && (DateTime.UtcNow - t0).TotalSeconds < 15)
+            var headers = resp.Content.Headers;
+            if (headers.ContentType?.MediaType?.ToLowerInvariant() is
+                "text/html" or "application/xhtml+xml" or "application/json")
+                return (0, 0, "返回网页或接口数据");
+            if (headers.ContentLength is long length && length < MinSample)
+                return (0, 0, $"响应过小（{length} B）");
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(deadline.Token);
+            var buffer = new byte[128 * 1024];
+            var warmLimit = Math.Min(1024 * 1024, Math.Min(headers.ContentLength ?? maxBytes, maxBytes) / 4);
+            long warmBytes = 0;
+            var warmTime = TimeSpan.Zero;
+            var clock = Stopwatch.StartNew();
+            deadline.CancelAfter(TimeSpan.FromSeconds(maxSeconds));
+            try
             {
-                int n = await stream.ReadAsync(buf, ct);
-                if (n == 0) break;
-                warm += n;
+                while (total < maxBytes && clock.Elapsed.TotalSeconds < maxSeconds)
+                {
+                    var count = (int)Math.Min(buffer.Length, maxBytes - total);
+                    int n = await stream.ReadAsync(buffer.AsMemory(0, count), deadline.Token);
+                    if (n == 0) break;
+                    total += n;
+                    if (warmBytes == 0 && (total >= warmLimit || clock.Elapsed.TotalSeconds >= maxSeconds / 3.0))
+                    {
+                        warmBytes = total;
+                        warmTime = clock.Elapsed;
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested)
+            {
+                // 到达测速时限时保留已经下载的样本，用户点击停止则交给上层处理。
             }
 
-            // 正式计时
-            long total = 0;
-            var t1 = DateTime.UtcNow;
-            while ((DateTime.UtcNow - t1).TotalSeconds < maxSeconds && total < maxBytes)
-            {
-                int n = await stream.ReadAsync(buf, ct);
-                if (n == 0) break;
-                total += n;
-            }
-            var elapsed = (DateTime.UtcNow - t1).TotalSeconds;
-            if (total == 0) return (0, 0, "无数据");
-            return (total / elapsed / 1e6, total * 8 / elapsed / 1e6, "");
+            ct.ThrowIfCancellationRequested();
+            var elapsed = clock.Elapsed;
+            if (total < MinSample)
+                return (0, total, $"有效数据不足（{total} B）");
+
+            // 短文件或慢连接可能在预热阶段结束，使用完整样本避免除零和误报。
+            if (total - warmBytes >= MinSample && elapsed > warmTime)
+                return ((total - warmBytes) / (elapsed - warmTime).TotalSeconds / 1e6, total, "");
+            return (total / Math.Max(elapsed.TotalSeconds, 1e-6) / 1e6, total, "");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            throw;
+            return (0, total, "响应超时");
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) { throw; }
+        catch (HttpRequestException ex)
         {
-            return (0, 0, ex.Message);
+            return (0, total, $"请求失败（{ex.HttpRequestError}）");
+        }
+        catch (IOException)
+        {
+            return (0, total, "下载中断");
         }
     }
 }
