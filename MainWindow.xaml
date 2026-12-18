@@ -254,7 +254,12 @@
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Margin="0,0,12,0">
-                                    <TextBlock Text="测速源 URL" FontSize="11" Foreground="#656D76" Margin="0,0,0,4"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                        <TextBlock Text="测速源 URL" FontSize="11" Foreground="#656D76"/>
+                                        <CheckBox x:Name="ChkFallback" IsChecked="True" FontSize="11" Margin="14,0,0,0"
+                                                  Foreground="#656D76" Content="Cloudflare / CacheFly 失败时使用 OVH 备用源"
+                                                  ToolTip="只对默认 Cloudflare 和 CacheFly 100mb.test 启用。取消勾选可固定测速源。"/>
+                                    </StackPanel>
                                     <TextBox x:Name="TxtUrl" Text="https://speed.cloudflare.com/__down?bytes=52428800"/>
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Bottom">
@@ -361,7 +366,7 @@
                                                 <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="88"/>
                                                 <ColumnDefinition Width="150"/>
-                                                <ColumnDefinition Width="96"/>
+                                                <ColumnDefinition Width="112"/>
                                                 <ColumnDefinition Width="72"/>
                                             </Grid.ColumnDefinitions>
 
@@ -404,7 +409,7 @@
                                                            ToolTip="{Binding StatusText}"/>
                                             </Border>
 
-                                            <!-- 重测按钮（仅 error 节点显示） -->
+                                            <!-- 重测按钮 -->
                                             <Button Grid.Column="6" Content="重测" Height="26" Padding="8,0"
                                                     Background="#FFF8C5" Foreground="#9A6700" BorderThickness="0"
                                                     FontSize="11" FontWeight="SemiBold" Cursor="Hand"

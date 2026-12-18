@@ -18,8 +18,8 @@ public partial class MainWindow : Window
     private MihomoClient? _mihomo;
     private NodeSpeedTestService? _service;
     private string _group = "";
-    private string _proxyUrl = "";
-    private string _originalNode = "";
+    private int _batchSize;
+    private HashSet<NodeResult> _pending = new();
     private CancellationTokenSource? _cts;
     private readonly ObservableCollection<NodeResult> _results = new();
 
@@ -27,39 +27,70 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         LstNodes.ItemsSource = _results;
-        Loaded += OnLoaded;
+        Loaded += OnRescan;
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs e)
+    // 启动和重新检测都重新发现控制接口，避免沿用已经失效的连接。
+    private async void OnRescan(object sender, RoutedEventArgs e)
     {
+        if (!BtnRescan.IsEnabled) return;
+        SetBusy(true);
+        BtnExport.IsEnabled = false;
+        TxtMeta.Text = TxtFooter.Text = "正在连接 Clash 内核…";
+        TxtFooter.ToolTip = null;
+        SetBadge("连接中", "#656D76");
+        TxtProgress.Text = "正在检测…";
+        Progress.Value = 0;
+        TxtDone.Text = "0 / 0";
+        TxtOkRate.Text = "—";
+        RecoBox.Visibility = Visibility.Collapsed;
+        TxtBestName.Text = TxtBestMeta.Text = "";
+
+        ResetConnection();
         try
         {
-            TxtMeta.Text = "正在连接 Clash 内核…";
-            _mihomo = await ConnectMihomoAsync();
-            var state = await _mihomo.GetStateAsync();
-            _proxyUrl = state.ProxyUrl;
+            var (client, state) = await MihomoConnection.ConnectAsync();
+            _mihomo = client;
+            ApplyState(client, state);
+            TxtProgress.Text = "就绪 · 等待开始";
             SetBadge("就绪", "#656D76");
-            await RefreshAllAsync(state);
         }
         catch (Exception ex)
         {
-            TxtMeta.Text = "无法连接 Clash：请确认已启动并载入订阅";
-            TxtFooter.Text = "连接失败：" + ex.Message;
+            ResetConnection();
+            _results.Clear();
+            RebindGrid();
+            TxtAirline.Text = TxtGroup.Text = TxtPort.Text = "—";
+            TxtAirline.ToolTip = TxtGroup.ToolTip = null;
+            TxtMeta.Text = "无法连接 Clash 内核";
+            TxtProgress.Text = "未连接";
+            TxtFooter.Text = "请检查 Clash 控制接口后点击“重新检测”";
+            TxtFooter.ToolTip = ex.Message;
             SetBadge("连接失败", "#CF222E");
-            MessageBox.Show("无法连接 Clash 内核。\n\n" + ex.Message +
-                "\n\n请确认：1) Clash Verge Rev 正在运行 2) 已载入订阅 3) 系统代理或 TUN 已开启。",
+            MessageBox.Show(this, ex.Message + "\n\n" + TxtFooter.Text,
                 "连接失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            BtnExport.IsEnabled = _results.Count > 0;
+            SetBusy(false);
         }
     }
 
-    /// <summary>重新检测：读 Verge 订阅(机场) + 拉取当前配置的节点列表。</summary>
-    private async Task RefreshAllAsync(ClashState? state = null)
+    private void ResetConnection()
     {
-        if (_mihomo == null) return;
-        state ??= await _mihomo.GetStateAsync();
+        _pending.Clear();
+        _service?.Dispose();
+        _service = null;
+        _mihomo?.Dispose();
+        _mihomo = null;
+        _group = "";
+    }
+
+    private void ApplyState(MihomoClient client, ClashState state)
+    {
         _group = state.Group;
-        _proxyUrl = state.ProxyUrl;
-        _service = new NodeSpeedTestService(_mihomo, _group, _proxyUrl);
+        _service = new NodeSpeedTestService(client, _group, state.ProxyUrl);
 
         // 机场 = Verge profiles.yaml 里的 remote 订阅
         var profiles = VergeProfiles.Load();
@@ -97,23 +128,11 @@ public partial class MainWindow : Window
             : "未检测到节点，请检查 Clash 订阅";
     }
 
-    private async void OnRescan(object sender, RoutedEventArgs e)
+    private void SetBusy(bool busy)
     {
-        try
-        {
-            BtnRescan.IsEnabled = false;
-            TxtFooter.Text = "正在重新检测…";
-            await RefreshAllAsync();
-            TxtFooter.Text = "重新检测完成";
-        }
-        catch (Exception ex)
-        {
-            TxtFooter.Text = "重新检测失败：" + ex.Message;
-        }
-        finally
-        {
-            BtnRescan.IsEnabled = true;
-        }
+        BtnRescan.IsEnabled = !busy;
+        BtnStart.IsEnabled = !busy && _service != null;
+        BtnUseBest.IsEnabled = !busy;
     }
 
     private static NodeResult MakeNode(string name, string type, int rank, bool isCurrent)
@@ -140,27 +159,6 @@ public partial class MainWindow : Window
         r.NotifyAll();
     }
 
-    private static async Task<MihomoClient> ConnectMihomoAsync()
-    {
-        string[] endpoints = { "", "http://127.0.0.1:9097", "http://127.0.0.1:9090" };
-        Exception? last = null;
-        foreach (var ep in endpoints)
-        {
-            var client = new MihomoClient(ep);
-            try
-            {
-                await client.GetStateAsync();
-                return client;
-            }
-            catch (Exception ex)
-            {
-                last = ex;
-                client.Dispose();
-            }
-        }
-        throw new InvalidOperationException("所有连接方式均失败：" + last?.Message);
-    }
-
     private TestOptions CurrentOptions()
     {
         return new TestOptions
@@ -168,14 +166,15 @@ public partial class MainWindow : Window
             Seconds = int.TryParse(TxtSeconds.Text, out var s) ? Math.Clamp(s, 3, 120) : 10,
             MaxMb = double.TryParse(TxtMaxMb.Text, out var m) ? Math.Clamp(m, 2, 500) : 30,
             Filter = TxtFilter.Text.Trim(),
-            Url = string.IsNullOrWhiteSpace(TxtUrl.Text) ? "https://speed.cloudflare.com/__down?bytes=52428800" : TxtUrl.Text.Trim(),
+            Url = string.IsNullOrWhiteSpace(TxtUrl.Text) ? TestOptions.DefaultUrl : TxtUrl.Text.Trim(),
             DelayOnly = ChkDelayOnly.IsChecked == true,
+            AllowFallback = ChkFallback.IsChecked == true,
         };
     }
 
     private async void OnStart(object sender, RoutedEventArgs e)
     {
-        if (_mihomo == null || _service == null) return;
+        if (!BtnStart.IsEnabled || _mihomo == null || _service == null) return;
         if (string.IsNullOrEmpty(_group))
         {
             MessageBox.Show("未检测到机场/选择组，请先点重新检测按钮。", "提示",
@@ -198,184 +197,200 @@ public partial class MainWindow : Window
         foreach (var r in _results)
         {
             r.DelayText = "—"; r.SpeedText = "—"; r.Mbs = 0; r.Ok = false; r.DelayMs = 0;
+            r.UsedFallback = false;
             r.ErrorOnly = false; r.RetestVisibility = Visibility.Collapsed;
             r.UseVisibility = Visibility.Collapsed;
             SetState(r, "等待", "#EAEEF2", "#656D76", "#D0D7DE");
         }
         RebindGrid();
         RecoBox.Visibility = Visibility.Collapsed;
-        Progress.Value = 0;
+        _batchSize = toTest.Count;
+        _pending = toTest.ToHashSet();
+        UpdateCounts("检测延迟");
 
-        _cts = new CancellationTokenSource();
-        var ct = _cts.Token;
-        BtnStart.IsEnabled = false;
+        using var cts = new CancellationTokenSource();
+        _cts = cts;
+        var ct = cts.Token;
+        SetBusy(true);
         BtnStop.IsEnabled = true;
         SetBadge("测速中…", "#0969DA");
 
-        // 记住当前节点，测完恢复
-        _originalNode = "";
-        try { _originalNode = (await _mihomo.GetStateAsync()).Proxies.TryGetValue(_group, out var g) ? g.Now ?? "" : ""; }
-        catch { }
-
-        int total = toTest.Count;
-        bool testCompleted = false;
+        string? originalNode = null;
+        NodeResult? current = null;
         try
         {
-            // ===== 阶段1：批量延迟检测 =====
+            // 阶段 1 不切换节点。延迟失败的节点也计入已处理数。
             var nodeNames = toTest.Select(r => r.Name).ToList();
-            Dispatcher.Invoke(() => TxtFooter.Text = $"阶段1/2：批量检测 {total} 个节点延迟…");
+            TxtFooter.Text = $"正在检测 {_batchSize} 个节点的延迟…";
             var delays = await _mihomo.GetGroupDelaysAsync(_group, opts.DelayUrl, 5000, ct);
+            ct.ThrowIfCancellationRequested();
             if (delays.Count == 0)
                 delays = await _mihomo.MeasureDelaysConcurrentAsync(nodeNames, opts.DelayUrl, 5000, ct);
+            ct.ThrowIfCancellationRequested();
 
-            Dispatcher.Invoke(() =>
+            foreach (var row in toTest)
             {
-                foreach (var row in toTest)
+                var d = delays.TryGetValue(row.Name, out var v) ? v : 0;
+                row.DelayMs = d;
+                row.DelayText = d > 0 ? $"{d} ms" : "error";
+                if (d <= 0)
                 {
-                    var d = delays.TryGetValue(row.Name, out var v) ? v : 0;
-                    row.DelayMs = d;
-                    row.DelayText = d > 0 ? $"{d} ms" : "error";
-                    if (d <= 0)
-                    {
-                        row.ErrorOnly = true;
-                        row.RetestVisibility = Visibility.Visible;
-                        SetState(row, "error", "#FFEBE9", "#CF222E", "#CF222E");
-                    }
+                    _pending.Remove(row);
+                    row.ErrorOnly = true;
+                    row.RetestVisibility = Visibility.Visible;
+                    SetState(row, "error", "#FFEBE9", "#CF222E", "#CF222E");
                 }
-                var selected = toTest.ToHashSet();
-                var ordered = toTest.Where(r => !r.ErrorOnly)
-                    .OrderBy(r => r.DelayMs)
-                    .ThenBy(r => r.Name, StringComparer.CurrentCulture)
-                    .Concat(toTest.Where(r => r.ErrorOnly)
-                        .OrderBy(r => r.Name, StringComparer.CurrentCulture))
-                    .Concat(_results.Where(r => !selected.Contains(r)))
-                    .ToList();
-                ReplaceResults(ordered, updateRanks: true);
-                RebindGrid();
-            });
+                else if (opts.DelayOnly)
+                {
+                    _pending.Remove(row);
+                    row.Ok = true;
+                    SetState(row, "完成", "#DAFBE1", "#1A7F37", "#1A7F37");
+                }
+            }
+            var selected = toTest.ToHashSet();
+            var alive = toTest.Where(r => !r.ErrorOnly)
+                .OrderBy(r => r.DelayMs)
+                .ThenBy(r => r.Name, StringComparer.CurrentCulture)
+                .ToList();
+            ReplaceResults(alive.Concat(toTest.Where(r => r.ErrorOnly)
+                    .OrderBy(r => r.Name, StringComparer.CurrentCulture))
+                .Concat(_results.Where(r => !selected.Contains(r))), updateRanks: true);
+            RebindGrid();
 
-            // 只测延迟模式：阶段1 即完成
             if (opts.DelayOnly)
             {
-                Dispatcher.Invoke(() =>
-                {
-                    RebindGrid();
-                    SetBadge("已完成", "#1A7F37");
-                    TxtFooter.Text = $"延迟检测完成 · {toTest.Count(r => r.DelayMs > 0)}/{total} 可用";
-                });
+                UpdateCounts("延迟检测完成");
+                SetBadge("已完成", "#1A7F37");
+                TxtFooter.Text = $"延迟检测完成 · {alive.Count}/{_batchSize} 可用";
                 return;
             }
 
-            // ===== 阶段2：按延迟从低到高逐个下载测速 =====
-            var selectedForTest = toTest.ToHashSet();
-            var alive = _results.Where(r => selectedForTest.Contains(r) && !r.ErrorOnly).ToList();
-            int done = 0;
-            Dispatcher.Invoke(() =>
+            // 阶段 2 只对延迟正常的节点测速，确保第一次切换前已记住原节点。
+            int skipped = _batchSize - alive.Count;
+            UpdateCounts("下载测速");
+            if (alive.Count > 0) originalNode = await CurrentNodeAsync(ct);
+            foreach (var row in alive)
             {
-                TxtProgress.Text = $"阶段2/2：下载测速 {alive.Count} 个可用节点";
-                Progress.Maximum = Math.Max(1, alive.Count);
-                Progress.Value = 0;
-                UpdateCounts(done, alive.Count);
-            });
+                ct.ThrowIfCancellationRequested();
+                current = row;
+                var node = new ProxyInfo { Name = row.Name, Type = row.Type };
+                SetState(row, "测速中", "#DDEBF6", "#0969DA", "#0969DA");
+                LstNodes.ScrollIntoView(row);
+                TxtCurrent.Text = TxtSideCurrent.Text = row.Name;
+                TxtFooter.Text = $"正在下载测速：{row.Name}";
+                var result = await Task.Run(() => _service.TestDownloadOnlyAsync(node, row.DelayMs, opts, ct), ct);
+                ct.ThrowIfCancellationRequested();
+                ApplyResult(row, result);
+                current = null;
+                UpdateCounts("下载测速");
+            }
 
-            await Task.Run(async () =>
+            var ok = toTest.Where(r => r.Ok && r.Mbs > 0)
+                .OrderByDescending(r => r.Mbs).ToList();
+            ReplaceResults(ok.Concat(_results.Where(r => !ok.Contains(r))), updateRanks: true);
+            RebindGrid();
+            if (ok.Count > 0)
             {
-                foreach (var row in alive)
-                {
-                    if (ct.IsCancellationRequested) break;
-                    var node = new ProxyInfo { Name = row.Name, Type = row.Type };
-                    Dispatcher.Invoke(() =>
-                    {
-                        SetState(row, "测速中", "#DDEBF6", "#0969DA", "#0969DA");
-                        LstNodes.ScrollIntoView(row);
-                        TxtCurrent.Text = row.Name;
-                        TxtSideCurrent.Text = row.Name;
-                        TxtFooter.Text = $"正在下载测速：{row.Name}";
-                    });
-                    var result = await _service.TestDownloadOnlyAsync(node, row.DelayMs, opts, ct);
-                    Dispatcher.Invoke(() =>
-                    {
-                        row.DelayText = result.DelayText;
-                        row.SpeedText = result.SpeedText;
-                        row.Ok = result.Ok;
-                        row.Mbs = result.Mbs;
-                        if (result.Ok)
-                            SetState(row, "完成", "#DAFBE1", "#1A7F37", "#1A7F37");
-                        else
-                            SetState(row, result.StatusText, "#FFEBE9", "#CF222E", "#CF222E");
-                        done++;
-                        Progress.Value = done;
-                        TxtProgress.Text = $"阶段2/2：下载测速 {done}/{alive.Count}";
-                        UpdateCounts(done, alive.Count);
-                    });
-                }
-            }, ct);
-
-            // ===== 汇总：按下载速度排序 =====
-            Dispatcher.Invoke(() =>
-            {
-                var ok = _results.Where(r => r.Ok && r.Mbs > 0)
-                    .OrderByDescending(r => r.Mbs).ToList();
-                var rest = _results.Where(r => !ok.Contains(r)).ToList();
-                var all = ok.Concat(rest).ToList();
-                foreach (var r in ok)
-                {
-                    r.UseVisibility = Visibility.Visible;
-                    r.RetestVisibility = Visibility.Collapsed;
-                    r.NotifyAll();
-                }
-                ReplaceResults(all, updateRanks: true);
-                RebindGrid();
-                if (ok.Count > 0)
-                {
-                    var best = ok[0];
-                    TxtBestName.Text = best.Name;
-                    TxtBestMeta.Text = $"{best.Mbs:F2} MB/s  ({best.Mbs * 8:F0} Mbps)  ·  延迟 {best.DelayText}";
-                    RecoBox.Visibility = Visibility.Visible;
-                }
+                var best = ok[0];
+                TxtBestName.Text = best.Name;
+                TxtBestMeta.Text = $"{best.Mbs:F2} MB/s  ({best.Mbs * 8:F0} Mbps)  ·  延迟 {best.DelayText}";
+                RecoBox.Visibility = Visibility.Visible;
                 SetBadge("已完成", "#1A7F37");
-                TxtProgress.Text = $"完成 · {ok.Count}/{total} 成功";
-                TxtFooter.Text = "测速完成，正在恢复原节点…";
-            });
-            testCompleted = true;
+            }
+            else SetBadge("无成功节点", "#CF222E");
+            UpdateCounts("完成");
+            var fallbackCount = ok.Count(r => r.UsedFallback);
+            TxtFooter.Text = $"测速完成 · 延迟失败跳过 {skipped} 个 · 备用源成功 {fallbackCount} 个";
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            Dispatcher.Invoke(() =>
-            {
-                SetBadge("已停止", "#9A6700");
-                TxtFooter.Text = "已停止，正在恢复原节点…";
-            });
+            SetBadge("已停止", "#9A6700");
+            UpdateCounts("已停止");
+            TxtFooter.Text = "已停止";
+        }
+        catch (Exception ex)
+        {
+            SetBadge("测速中断", "#CF222E");
+            UpdateCounts("测速中断");
+            TxtFooter.Text = $"测速中断：{ex.Message}";
         }
         finally
         {
-            bool restored = true;
-            try
-            {
-                if (!string.IsNullOrEmpty(_originalNode) && _mihomo != null)
-                    await _mihomo.SelectProxyAsync(_group, _originalNode);
-            }
-            catch { restored = false; }
-            BtnStart.IsEnabled = true;
             BtnStop.IsEnabled = false;
-            Dispatcher.Invoke(() =>
+            _cts = null;
+            TxtCurrent.Text = "";
+            TxtSideCurrent.Text = "—";
+            foreach (var row in _pending)
             {
-                TxtCurrent.Text = "";
-                TxtSideCurrent.Text = "—";
-                if (testCompleted)
-                    TxtFooter.Text = restored ? "测速完成，已恢复原节点" : "测速完成，但恢复原节点失败";
-            });
+                row.RetestVisibility = Visibility.Visible;
+                var status = row == current ? (ct.IsCancellationRequested ? "已停止" : "中断") : "未完成";
+                SetState(row, status, "#FFF8C5", "#9A6700", "#9A6700");
+            }
+            await RestoreNodeAsync(originalNode);
+            SetBusy(false);
         }
     }
 
-    /// <summary>手动重测单个 error 节点（完整流程：切换+延迟+下载）。</summary>
+    private void ApplyResult(NodeResult row, NodeResult result)
+    {
+        _pending.Remove(row);
+        row.DelayText = result.DelayText;
+        row.SpeedText = result.SpeedText;
+        row.Ok = result.Ok;
+        row.UsedFallback = result.UsedFallback;
+        row.Mbs = result.Mbs;
+        row.DelayMs = result.DelayMs;
+        row.ErrorOnly = !result.Ok;
+        row.RetestVisibility = !result.Ok ? Visibility.Visible : Visibility.Collapsed;
+        row.UseVisibility = result.Ok ? Visibility.Visible : Visibility.Collapsed;
+        if (result.Ok)
+            SetState(row, result.StatusText, "#DAFBE1", "#1A7F37", "#1A7F37");
+        else
+            SetState(row, result.StatusText, "#FFEBE9", "#CF222E", "#CF222E");
+    }
+
+    private async Task<string> CurrentNodeAsync(CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        ClashState state;
+        try { state = await _mihomo!.GetStateAsync(timeout.Token); }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            throw new InvalidOperationException("无法读取原节点，已取消切换，请重新检测。");
+        }
+        if (!state.Proxies.TryGetValue(_group, out var group) || string.IsNullOrEmpty(group.Now))
+            throw new InvalidOperationException("未能确认原节点，已取消切换。");
+        return group.Now;
+    }
+
+    private async Task RestoreNodeAsync(string? originalNode)
+    {
+        if (originalNode == null) return;
+        var summary = TxtFooter.Text;
+        TxtFooter.Text = summary + " · 正在恢复原节点…";
+        try
+        {
+            // 即使测速被停止也要恢复并核对实际选择。
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await _mihomo!.SelectProxyAsync(_group, originalNode, timeout.Token);
+            var restored = await CurrentNodeAsync(timeout.Token) == originalNode;
+            TxtFooter.Text = summary + (restored ? " · 已恢复原节点" : " · 恢复原节点失败，请检查 Clash");
+        }
+        catch
+        {
+            TxtFooter.Text = summary + " · 无法确认已恢复原节点，请检查 Clash";
+        }
+    }
+
+    /// <summary>手动重测失败或未完成的节点。</summary>
     private async void OnRetest(object sender, RoutedEventArgs e)
     {
         if (_mihomo == null || _service == null) return;
         if (sender is not Button btn || btn.Tag is not string name) return;
         if (!BtnStart.IsEnabled)
         {
-            TxtFooter.Text = "测速进行中，请先停止再重测。";
+            TxtFooter.Text = "请等待当前操作完成后再重测。";
             return;
         }
         if (string.IsNullOrEmpty(_group)) return;
@@ -384,55 +399,50 @@ public partial class MainWindow : Window
         if (row == null) return;
 
         var opts = CurrentOptions();
-        _service = new NodeSpeedTestService(_mihomo, _group, _proxyUrl);
-        BtnStart.IsEnabled = false;
-        BtnRescan.IsEnabled = false;
+        SetBusy(true);
         row.RetestVisibility = Visibility.Collapsed;
         SetState(row, "测速中", "#DDEBF6", "#0969DA", "#0969DA");
         TxtFooter.Text = $"正在重测：{name}";
 
-        string nodeBeforeRetest = "";
+        string? nodeBeforeRetest = null;
+        using var cts = new CancellationTokenSource();
+        _cts = cts;
+        BtnStop.IsEnabled = true;
         try
         {
-            var state = await _mihomo.GetStateAsync();
-            nodeBeforeRetest = state.Proxies.TryGetValue(_group, out var group) ? group.Now : "";
-        }
-        catch { }
-
-        try
-        {
+            nodeBeforeRetest = await CurrentNodeAsync(cts.Token);
+            cts.Token.ThrowIfCancellationRequested();
             var node = new ProxyInfo { Name = name, Type = row.Type };
-            var result = await _service.TestAsync(node, opts, CancellationToken.None);
-            row.DelayText = result.DelayText;
-            row.SpeedText = result.SpeedText;
-            row.Ok = result.Ok;
-            row.Mbs = result.Mbs;
-            row.DelayMs = result.DelayMs;
-            row.ErrorOnly = !result.Ok;
-            row.RetestVisibility = !result.Ok ? Visibility.Visible : Visibility.Collapsed;
-            row.UseVisibility = result.Ok ? Visibility.Visible : Visibility.Collapsed;
-            if (result.Ok)
-                SetState(row, "完成", "#DAFBE1", "#1A7F37", "#1A7F37");
-            else
-                SetState(row, result.StatusText, "#FFEBE9", "#CF222E", "#CF222E");
-            TxtFooter.Text = $"重测完成：{name} → {result.SpeedText}";
+            var result = await Task.Run(() => _service.TestAsync(node, opts, cts.Token), cts.Token);
+            cts.Token.ThrowIfCancellationRequested();
+            ApplyResult(row, result);
+            UpdateCounts("重测后");
+            SetBadge(result.Ok ? "重测成功" : "重测失败", result.Ok ? "#1A7F37" : "#CF222E");
+            TxtFooter.Text = result.Ok
+                ? $"重测{result.StatusText}：{name} → {result.SpeedText}"
+                : $"重测失败：{name} · {result.StatusText}";
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            row.RetestVisibility = Visibility.Visible;
+            SetState(row, "已停止", "#FFF8C5", "#9A6700", "#9A6700");
+            SetBadge("已停止", "#9A6700");
+            TxtFooter.Text = "已停止重测";
         }
         catch (Exception ex)
         {
             row.RetestVisibility = Visibility.Visible;
             row.UseVisibility = Visibility.Collapsed;
             SetState(row, "重测失败", "#FFEBE9", "#CF222E", "#CF222E");
+            SetBadge("重测失败", "#CF222E");
             TxtFooter.Text = $"重测失败：{ex.Message}";
         }
         finally
         {
-            if (!string.IsNullOrEmpty(nodeBeforeRetest))
-            {
-                try { await _mihomo.SelectProxyAsync(_group, nodeBeforeRetest); }
-                catch { TxtFooter.Text += " · 恢复原节点失败"; }
-            }
-            BtnStart.IsEnabled = true;
-            BtnRescan.IsEnabled = true;
+            BtnStop.IsEnabled = false;
+            _cts = null;
+            await RestoreNodeAsync(nodeBeforeRetest);
+            SetBusy(false);
         }
     }
 
@@ -487,12 +497,12 @@ public partial class MainWindow : Window
         if (_mihomo == null || string.IsNullOrEmpty(_group)) return;
         if (!BtnStart.IsEnabled)
         {
-            TxtFooter.Text = "测速进行中，完成或停止后才能切换节点。";
+            TxtFooter.Text = "请等待当前操作完成后再切换节点。";
             return;
         }
 
         SetUseButtonsEnabled(false);
-        BtnUseBest.IsEnabled = false;
+        SetBusy(true);
         TxtFooter.Text = $"正在切换到：{name}…";
         try
         {
@@ -521,7 +531,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            BtnUseBest.IsEnabled = true;
+            SetBusy(false);
         }
     }
 
@@ -534,12 +544,15 @@ public partial class MainWindow : Window
         }
     }
 
-    private void UpdateCounts(int done, int total)
+    private void UpdateCounts(string phase)
     {
-        TxtDone.Text = $"{done} / {total}";
-        var ok = _results.Count(r => r.Ok);
-        var pct = _results.Count == 0 ? 0 : (double)ok / _results.Count * 100;
-        TxtOkRate.Text = $"{ok}/{_results.Count}  ({pct:F0}%)";
+        int done = _batchSize - _pending.Count;
+        int ok = _results.Count(r => r.Ok);
+        Progress.Maximum = _batchSize;
+        Progress.Value = done;
+        TxtProgress.Text = $"{phase} · 已处理 {done}/{_batchSize} · 成功 {ok}/{_batchSize}";
+        TxtDone.Text = $"{done} / {_batchSize}";
+        TxtOkRate.Text = $"{ok}/{_batchSize}  ({100d * ok / _batchSize:F0}%)";
     }
 
     private void RebindGrid()
